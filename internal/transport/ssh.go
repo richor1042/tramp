@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"os"
+	pathpkg "path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -163,6 +165,9 @@ func (t *SSHTransport) Exec(ctx context.Context, command string, opts *ExecOptio
 
 	// Wrap with cwd if configured
 	wrapped := t.driver.CwdWrap(command, t.cfg.Cwd)
+	if t.isWindows() {
+		wrapped = shell.WindowsPrelude + wrapped
+	}
 
 	session, err := client.NewSession()
 	if err != nil {
@@ -249,7 +254,7 @@ func (t *SSHTransport) WriteFile(ctx context.Context, path string, content []byt
 	}
 
 	// Ensure parent directory exists
-	dir := filepath.Dir(resolved)
+	dir := t.remoteDir(resolved)
 	if err := sftpClient.MkdirAll(dir); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
@@ -259,15 +264,19 @@ func (t *SSHTransport) WriteFile(ctx context.Context, path string, content []byt
 		return err
 	}
 	tmp := fmt.Sprintf("%s/.tramp-%x.tmp", filepath.ToSlash(dir), suffix)
-	if err := uploadTemp(sftpClient, tmp, content, statErr == nil); err != nil {
+	if err := uploadTemp(sftpClient, tmp, content, statErr == nil && !t.isWindows()); err != nil {
 		sftpClient.Remove(tmp)
 		return fmt.Errorf("uploading %s (original not modified): %w", resolved, err)
 	}
 
 	var cmd string
 	if t.cfg.Shell == "pwsh" {
+		quoted := shell.NewPwshDriver() // method arguments must always be quoted
 		cmd = fmt.Sprintf("$ErrorActionPreference = 'Stop'; [IO.File]::Copy(%s, %s, $true)",
-			t.driver.Escape(tmp), t.driver.Escape(resolved))
+			quoted.ForceQuote(tmp), quoted.ForceQuote(resolved))
+		if t.isWindows() {
+			cmd = shell.WindowsPrelude + cmd
+		}
 	} else {
 		cmd = fmt.Sprintf("cp -- %s %s", t.driver.Escape(tmp), t.driver.Escape(resolved))
 	}
@@ -403,6 +412,9 @@ func (t *SSHTransport) execSimple(_ context.Context, command string) (string, er
 
 // resolvePath resolves a path relative to the configured cwd.
 func (t *SSHTransport) resolvePath(path string) string {
+	if t.isWindows() {
+		return resolveWindowsPath(path, t.cfg.Cwd)
+	}
 	if filepath.IsAbs(path) || strings.HasPrefix(path, "/") {
 		return path
 	}
@@ -410,6 +422,42 @@ func (t *SSHTransport) resolvePath(path string) string {
 		return t.cfg.Cwd + "/" + path
 	}
 	return path
+}
+
+func (t *SSHTransport) isWindows() bool {
+	return t.info != nil && t.info.Platform == "windows"
+}
+
+// remoteDir returns the parent directory of an already resolved path.
+func (t *SSHTransport) remoteDir(resolved string) string {
+	if !t.isWindows() {
+		return filepath.Dir(resolved)
+	}
+	dir := pathpkg.Dir(resolved)
+	if strings.HasSuffix(dir, ":") {
+		dir += "/" // "C:" alone means the current directory of that drive
+	}
+	return dir
+}
+
+var windowsDrive = regexp.MustCompile(`^/?([A-Za-z]:)(/|$)`)
+
+// resolveWindowsPath resolves a path for a Windows remote, whatever system
+// tramp itself runs on. The result uses forward slashes, which both SFTP and
+// PowerShell accept.
+func resolveWindowsPath(path, cwd string) string {
+	path = strings.ReplaceAll(path, `\`, "/")
+	if m := windowsDrive.FindStringSubmatch(path); m != nil {
+		path = strings.TrimPrefix(path, "/")
+		if m[2] == "" {
+			path += "/"
+		}
+		return path
+	}
+	if strings.HasPrefix(path, "/") || cwd == "" {
+		return path
+	}
+	return strings.TrimSuffix(resolveWindowsPath(cwd, ""), "/") + "/" + path
 }
 
 // parseSSHHost splits "user@host" into user and host parts.

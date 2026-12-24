@@ -1,0 +1,46 @@
+name: Windows remote
+
+on:
+  push:
+    branches: [main, fix/windows-paths]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-remote:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Set up the restricted user (twice, it must be repeatable)
+        shell: powershell
+        run: |
+          New-Item -ItemType Directory C:\proj, "$env:USERPROFILE\.ssh" -Force | Out-Null
+          Set-Content "$env:USERPROFILE\secret.txt" 'private'
+          cmd /c "ssh-keygen -q -t ed25519 -N """" -C ci -f %USERPROFILE%\.ssh\ci"
+          $pub = (Get-Content "$env:USERPROFILE\.ssh\ci.pub").Trim()
+          1..2 | ForEach-Object { .\examples\windows\setup.ps1 -Root C:\proj -PublicKey $pub -SkipTunnel }
+          $k = (Get-Content C:\ProgramData\ssh\ssh_host_ed25519_key.pub).Split(' ')[0..1] -join ' '
+          Set-Content "$env:USERPROFILE\.ssh\known_hosts" "127.0.0.1 $k" -Encoding ascii
+      - name: Remote tools over real Windows OpenSSH
+        shell: bash
+        run: |
+          export TRAMP_TEST_WIN_KEY="$USERPROFILE\\.ssh\\ci" TRAMP_TEST_WIN_ROOT=C:/proj TRAMP_TEST_WIN_SECRET="$USERPROFILE\\secret.txt"
+          go test ./internal/mcp -run TestRealWindowsRemote -count=1 -v
+      - name: Launcher folder checks
+        shell: powershell
+        run: |
+          $d = "$env:LOCALAPPDATA\claude-tunnel"; New-Item -ItemType Directory -Force $d, 'C:\proj\my app\sub', C:\proj2 | Out-Null
+          Copy-Item examples\windows\rclaude.ps1 $d
+          '{"Root":"C:\\proj","Server":"x@x","Port":22}' | Set-Content "$d\config.json"
+          Set-Location 'C:\proj\my app\sub'; $a = powershell -NoProfile -ExecutionPolicy Bypass -File "$d\rclaude.ps1" -Check; "$a"
+          if ($LASTEXITCODE -ne 0 -or "$a" -notlike 'ok:*') { exit 1 }
+          Set-Location C:\proj2; powershell -NoProfile -ExecutionPolicy Bypass -File "$d\rclaude.ps1" -Check
+          if ($LASTEXITCODE -ne 1) { exit 1 }
+          exit 0

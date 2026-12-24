@@ -84,7 +84,7 @@ func TestPwshMkdirCommand(t *testing.T) {
 func TestPwshCwdWrap(t *testing.T) {
 	d := NewPwshDriver()
 	got := d.CwdWrap("Get-ChildItem", `C:\Users\project`)
-	expected := `Set-Location C:\Users\project; Get-ChildItem`
+	expected := `Set-Location -LiteralPath C:\Users\project -ErrorAction Stop; Get-ChildItem`
 	if got != expected {
 		t.Errorf("CwdWrap = %q, want %q", got, expected)
 	}

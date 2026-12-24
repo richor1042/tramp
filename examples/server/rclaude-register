@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -I
+# Usage: rclaude-register <target> <port>   (the PC's SSH host public key on stdin)
+# Trusts that host key for the tunnel port and adds the PC as a tramp target.
+import json, os, re, subprocess, sys
+name, port = sys.argv[1], sys.argv[2]
+key = " ".join(sys.stdin.read().lstrip("\ufeff").split()[:2])
+if not re.fullmatch(r"[a-z]{1,20}", name) or name == "mac" or not re.fullmatch(r"222[3-9]", port):
+    sys.exit("bad target or port")
+if not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+", key):
+    sys.exit("no ssh-ed25519 host key received")
+host = "[127.0.0.1]:" + port
+known = os.path.expanduser("~/.ssh/known_hosts")
+subprocess.run(["ssh-keygen", "-R", host, "-f", known], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+with open(known, "a") as f:
+    f.write(host + " " + key + "\n")
+path = os.path.expanduser("~/.claude/tramp.json")
+cfg = json.load(open(path))
+ident = cfg["targets"].get("mac", {}).get("identityFile", "~/.ssh/id_ed25519")
+cfg["targets"][name] = {"type": "ssh", "host": "claudedev@127.0.0.1", "port": int(port), "identityFile": ident, "shell": "pwsh"}
+with open(path + ".tmp", "w") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+os.replace(path + ".tmp", path)
+print("registered " + name + " on port " + port)

@@ -8,6 +8,10 @@ import (
 
 var pwshSafeChars = regexp.MustCompile(`^[a-zA-Z0-9._\-/\\=:@]+$`)
 
+// WindowsPrelude goes before every command on Windows. Without it output uses
+// the system code page, which garbles any non-English text.
+const WindowsPrelude = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue'; "
+
 type PwshDriver struct{}
 
 func NewPwshDriver() *PwshDriver {
@@ -51,7 +55,8 @@ func (d *PwshDriver) CwdWrap(command string, cwd string) string {
 	if cwd == "" {
 		return command
 	}
-	return fmt.Sprintf("Set-Location %s; %s", d.Escape(cwd), command)
+	// Stop, so that a missing directory does not run the command elsewhere.
+	return fmt.Sprintf("Set-Location -LiteralPath %s -ErrorAction Stop; %s", d.Escape(cwd), command)
 }
 
 func (d *PwshDriver) SessionSetup() string {

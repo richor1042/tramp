@@ -1,0 +1,5 @@
+#!/bin/bash
+# Usage: rclaude-free-port <port>   Drops a dead tunnel still holding the port.
+[[ $1 =~ ^222[0-9]$ ]] || { echo "bad port"; exit 2; }
+p=$(ss -Hlntp "sport = :$1" | grep -o '"sshd",pid=[0-9]*' | grep -o '[0-9]*$' | sort -u)
+[ -z "$p" ] || kill $p

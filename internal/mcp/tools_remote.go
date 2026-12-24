@@ -171,7 +171,7 @@ func (s *Service) RemoteGlob(ctx context.Context, targetName, pattern, path stri
 		return "", err
 	}
 	if info != nil && info.Shell == "pwsh" {
-		cmd = fmt.Sprintf("Get-ChildItem -Path %s -Recurse -Name -Filter %s", quotedPath, quotedPattern)
+		cmd = fmt.Sprintf("Get-ChildItem -LiteralPath %s -Recurse -File -Name -Filter %s | Select-Object -First 250", quotedPath, quotedPattern)
 	} else {
 		cmd = fmt.Sprintf("find %s -name %s -type f 2>/dev/null | head -250 | sort", quotedPath, quotedPattern)
 	}
@@ -203,6 +203,18 @@ func (s *Service) RemoteGrep(ctx context.Context, targetName, pattern, path, fil
 	quotedPattern, err := quote(info, pattern)
 	if err != nil {
 		return "", err
+	}
+
+	if info != nil && info.Shell == "pwsh" {
+		cmd, err := pwshGrepCommand(info, quotedPath, quotedPattern, glob, outputMode, contextLines)
+		if err != nil {
+			return "", err
+		}
+		result, err := conn.Exec(ctx, cmd, nil)
+		if err != nil {
+			return "", err
+		}
+		return result.Stdout, nil
 	}
 
 	var args []string
@@ -237,6 +249,35 @@ func (s *Service) RemoteGrep(ctx context.Context, targetName, pattern, path, fil
 	return result.Stdout, nil
 }
 
+// pwshGrepCommand is the PowerShell counterpart of the grep command line, with
+// the same output format. It contains no double quotes, so that it survives
+// being passed through the Windows command line.
+func pwshGrepCommand(info *transport.RemoteInfo, quotedPath, quotedPattern, glob, outputMode string, contextLines int) (string, error) {
+	cmd := "Get-ChildItem -LiteralPath " + quotedPath + " -Recurse -File -ErrorAction SilentlyContinue"
+	if glob != "" {
+		filter, err := quote(info, glob)
+		if err != nil {
+			return "", err
+		}
+		cmd += " -Filter " + filter
+	}
+	cmd += " | Select-String -CaseSensitive -Encoding utf8 -ErrorAction SilentlyContinue -Pattern " + quotedPattern
+	switch {
+	case outputMode == "files_with_matches":
+		cmd += " -List | ForEach-Object { $_.Path }"
+	case outputMode == "count":
+		cmd += " | Group-Object Path | ForEach-Object { $_.Name + ':' + $_.Count }"
+	case contextLines > 0:
+		cmd += fmt.Sprintf(" -Context %d | ForEach-Object { $m = $_; $n = $m.LineNumber - $m.Context.PreContext.Count; "+
+			"$m.Context.PreContext | ForEach-Object { $m.Path + '-' + $n + '-' + $_; $n++ }; "+
+			"$m.Path + ':' + $m.LineNumber + ':' + $m.Line; $n = $m.LineNumber + 1; "+
+			"$m.Context.PostContext | ForEach-Object { $m.Path + '-' + $n + '-' + $_; $n++ }; '--' }", contextLines)
+	default:
+		cmd += " | ForEach-Object { $_.Path + ':' + $_.LineNumber + ':' + $_.Line }"
+	}
+	return cmd + " | Select-Object -First 250", nil
+}
+
 // RemoteLS lists a directory on the specified or active target.
 func (s *Service) RemoteLS(ctx context.Context, targetName, path string) (string, error) {
 	conn, tgt, err := s.getConnection(ctx, targetName)
@@ -256,7 +297,7 @@ func (s *Service) RemoteLS(ctx context.Context, targetName, path string) (string
 	}
 	var cmd string
 	if info != nil && info.Shell == "pwsh" {
-		cmd = fmt.Sprintf("Get-ChildItem -Path %s | Format-Table -AutoSize Name, Length, LastWriteTime", quotedPath)
+		cmd = fmt.Sprintf("Get-ChildItem -LiteralPath %s | Format-Table -AutoSize Name, Length, LastWriteTime", quotedPath)
 	} else {
 		cmd = fmt.Sprintf("ls -la %s", quotedPath)
 	}
