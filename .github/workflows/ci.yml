@@ -169,7 +169,8 @@ jobs:
       - name: Wait for SSH ready
         run: |
           for i in $(seq 1 30); do
-            if ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+            # Records the throwaway container's host key, which tramp requires.
+            if ssh -o StrictHostKeyChecking=accept-new \
                    -i /tmp/tramp-test-key -p 2222 testuser@localhost echo ok 2>/dev/null; then
               echo "SSH ready"
               exit 0
