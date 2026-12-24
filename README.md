@@ -166,6 +166,135 @@ When a target is active, tramp exposes a `tramp://context` MCP resource that inj
 
 Both **bash** (POSIX) and **PowerShell** (pwsh) are supported on remote targets. Shell drivers handle escaping and command generation per-shell.
 
+## 示例：服务器上的 Claude 操作自己的 Mac
+
+Claude Code 在一台小服务器上登录和运行，代码、命令和 Docker 都在 Mac 上，服务器只做中转。以下 `<...>` 都是占位符。
+
+```
+Mac 终端 ──ssh──▶ 服务器：Claude Code + tramp
+Mac sshd ◀──反向隧道 127.0.0.1:2222── 服务器
+```
+
+### 权限一览
+
+Claude 在 Mac 上使用单独的普通账号 `claudedev`（非管理员，没有 sudo）。
+
+| 位置或能力 | 权限 |
+|---|---|
+| `<项目根目录>` 下的所有项目 | 可读、可改，新建的文件自动继承 |
+| 个人目录和 `~/Documents` 的其他内容 | 禁止读取，新建的内容也一样 |
+| `~/package.json` | 只读；Vite 等工具会向上级目录查找它 |
+| Node / npm | 装在 `claudedev` 自己的目录 |
+| Docker | 可用，见下方警告 |
+| 服务器本机的文件和命令 | 每次都要确认 |
+
+> **警告：** 能访问 Docker 的 socket，就能用容器挂载并读写你的个人目录，上面的“禁止读取”拦不住这种方式。只在能接受这一点时开放。
+>
+> 项目目录里的 `.env` 和密钥文件，Claude 也能读到。
+
+### Mac 端配置
+
+**1. SSH 登录。** 打开“远程登录”，在 `claudedev` 的 `~/.ssh/authorized_keys` 里限制密钥只能从本机（即隧道）使用：
+
+```
+restrict,port-forwarding,permitopen="localhost:*",permitopen="127.0.0.1:*",from="127.0.0.1,::1" ssh-ed25519 <服务器公钥>
+```
+
+**2. 反向隧道。** 用 launchd 保持运行（`RunAtLoad` + `KeepAlive`）：
+
+```bash
+ssh -N -p <端口> -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -o ExitOnForwardFailure=yes -R 127.0.0.1:2222:127.0.0.1:22 <用户>@<服务器>
+```
+
+**3. 项目目录授权。** 自己的账号和 `claudedev` 都要加，这样双方都能改对方新建的文件。跳过符号链接，避免改到目录外面：
+
+```bash
+R="list,add_file,search,delete,add_subdirectory,delete_child,readattr,writeattr,readextattr,writeextattr,readsecurity,read,write,append,execute,file_inherit,directory_inherit"
+for u in "$(id -un)" claudedev; do
+  find "<项目根目录>" ! -type l -print0 | xargs -0 chmod +a "user:$u allow $R"
+done
+```
+
+**4. 个人目录限制。** 先给个人目录和 `~/Documents` 里的每一项（项目根目录除外）加上：
+
+```bash
+chmod +a "user:claudedev deny read,execute,readattr,readextattr,readsecurity" "<每一项>"
+```
+
+再对个人目录和 `~/Documents` 本身设置“只能穿过、不能列出，新内容默认禁止”：
+
+```bash
+chmod +a "user:claudedev allow search" "$d"
+chmod +a "user:claudedev deny read,execute,file_inherit,directory_inherit,limit_inherit,only_inherit" "$d"
+chmod +a "user:claudedev deny list" "$d"
+```
+
+注意：`chmod -a` 会把同样的权限从其他规则里一起去掉。替换规则时先删旧的再加新的，然后用 `ls -lde` 检查。
+
+**5. Node。** 把官方安装包校验后解压到 `claudedev` 的 `~/.local/node`，并在它的 `~/.zshenv` 里加上：
+
+```bash
+export PATH="$HOME/.local/node/bin:$PATH"
+```
+
+**6. Docker Desktop（可选）。** 按第 4 步的方法处理 `~/.docker`，只放行 `run` 目录和 socket：
+
+```bash
+chmod +a "user:claudedev allow search" ~/.docker/run
+chmod +a "user:claudedev allow read,write,readattr,file_inherit,only_inherit" ~/.docker/run
+chmod +a "user:claudedev allow read,write,readattr" ~/.docker/run/docker.sock
+```
+
+再把 Docker Desktop 自带的 `docker-compose` 和 `docker-buildx` 链接到 `claudedev` 的 `~/.docker/cli-plugins/`。
+
+### 服务器端配置
+
+`~/.claude/tramp.json`：
+
+```json
+{
+  "default": "mac",
+  "targets": {
+    "mac": {
+      "type": "ssh",
+      "host": "claudedev@127.0.0.1",
+      "port": 2222,
+      "identityFile": "~/.ssh/<私钥>",
+      "shell": "bash",
+      "cwd": "<项目根目录>"
+    }
+  }
+}
+```
+
+`~/.claude/settings.json`，操作服务器本机、增删目标和端口转发都要先确认，并关闭非必要的网络流量（包括自动更新）：
+
+```json
+{
+  "env": { "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1" },
+  "permissions": {
+    "ask": [
+      "Bash", "Read", "Edit", "Write", "NotebookEdit", "Glob", "Grep",
+      "mcp__tramp__target_add", "mcp__tramp__target_remove", "mcp__tramp__forward_port"
+    ]
+  }
+}
+```
+
+`~/.claude/CLAUDE.md` 写明：默认用 tramp 操作 Mac；只有用户在当次请求里明确要求时才操作服务器；连不上 Mac 就停下，不改在服务器上做；权限不足时告诉用户，不设法绕过。
+
+### 日常使用
+
+用一个本地启动脚本 `rclaude`（不在本仓库里）把当前目录传给服务器，服务器为每个目录生成一份 `cwd` 指向它的 `.claude/tramp.json`，再在 tmux 里启动 Claude：
+
+```bash
+cd <项目根目录>/<项目>
+rclaude
+```
+
+Claude 顶部显示的 `~/work/<项目>-<编号>` 是服务器上存放这份配置的目录，实际修改的是 Mac 上的项目。
+
 ## License
 
 LGPL-3.0
