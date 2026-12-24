@@ -34,4 +34,7 @@ os.environ["PATH"] = os.path.expanduser("~/.local/bin") + ":" + os.environ.get("
 cmd = ["claude", "--append-system-prompt", note]
 if args:
     os.execvp("claude", cmd + args)
-os.execvp("tmux", ["tmux", "new-session", "-A", "-s", name, "-c", stub] + cmd)
+# Windows sends no language setting; without one tmux assumes a non-UTF-8 screen.
+if "UTF-8" not in (os.environ.get("LC_ALL") or os.environ.get("LANG") or "").upper():
+    os.environ["LC_ALL"] = "C.UTF-8"
+os.execvp("tmux", ["tmux", "-u", "new-session", "-A", "-s", name, "-c", stub] + cmd)
