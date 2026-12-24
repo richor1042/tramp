@@ -50,17 +50,15 @@ if (-not (Get-LocalGroupMember -SID S-1-5-32-545 -ErrorAction SilentlyContinue |
 }
 
 Step 'Key'
-# Run as the new user, so that Windows creates its profile and it owns the file.
-$line = 'restrict,port-forwarding,permitopen="localhost:*",permitopen="127.0.0.1:*",from="127.0.0.1,::1" ' + $PublicKey
-$inner = '$ErrorActionPreference = "Stop"; New-Item -ItemType Directory -Force "$env:USERPROFILE\.ssh" | Out-Null; ' +
-  'Set-Content -LiteralPath "$env:USERPROFILE\.ssh\authorized_keys" -Encoding ascii -Value ''' + $line + ''''
-$enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
+# Starting anything as the new user makes Windows create its profile folder.
 $cred = New-Object Management.Automation.PSCredential("$env:COMPUTERNAME\$user", $pw)
-$p = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $env:SystemRoot `
-  -ArgumentList '-NoProfile', '-NonInteractive', '-EncodedCommand', $enc -PassThru -WindowStyle Hidden
+$p = Start-Process "$env:SystemRoot\System32\whoami.exe" -Credential $cred -LoadUserProfile -WorkingDirectory $env:SystemRoot -PassThru -WindowStyle Hidden
 if (-not $p.WaitForExit(60000)) { throw 'Creating the user profile timed out.' }
 $prof = (Get-CimInstance Win32_UserProfile -Filter "SID='$sid'").LocalPath
-if (-not $prof -or -not (Test-Path "$prof\.ssh\authorized_keys")) { throw 'The key could not be stored in the new profile.' }
+if (-not $prof -or -not (Test-Path $prof)) { throw 'The user profile was not created.' }
+New-Item -ItemType Directory -Force "$prof\.ssh" | Out-Null
+Set-Content -LiteralPath "$prof\.ssh\authorized_keys" -Encoding ascii -Value (
+  'restrict,port-forwarding,permitopen="localhost:*",permitopen="127.0.0.1:*",from="127.0.0.1,::1" ' + $PublicKey)
 
 Step 'SSH service'
 $hadSshd = [bool](Get-Service sshd -ErrorAction SilentlyContinue)

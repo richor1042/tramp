@@ -1,0 +1,37 @@
+#!/usr/bin/python3 -I
+# Usage: rclaude-start [--target <name>] <base64 of a folder on the PC> [claude args]
+# Each folder gets its own small folder here, holding settings and history only.
+import base64, hashlib, json, os, re, sys
+args = sys.argv[1:]
+target = "mac"
+if args[:1] == ["--target"]:
+    target, args = args[1], args[2:]
+folder = base64.b64decode(args.pop(0)).decode()
+targets = json.load(open(os.path.expanduser("~/.claude/tramp.json")))["targets"]
+if target not in targets:
+    sys.exit("unknown target " + target + "; run the setup script on that PC first")
+if not re.match(r"/|[A-Za-z]:/", folder) or "/../" in folder + "/":
+    sys.exit("not an absolute folder: " + folder)
+tag = re.sub(r"[^A-Za-z0-9_-]+", "-", os.path.basename(folder)).strip("-") or "dir"
+ident = folder if target == "mac" else target + ":" + folder.lower()
+name = tag[:30] + "-" + hashlib.sha256(ident.encode()).hexdigest()[:6]
+stub = os.path.expanduser("~/work/" + name)
+os.makedirs(stub + "/.claude", exist_ok=True)
+path = stub + "/.claude/tramp.json"
+cfg = json.load(open(path)) if os.path.exists(path) else {"targets": {}}
+cfg["default"] = target
+cfg["targets"][target] = {**targets[target], "cwd": folder}
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2, ensure_ascii=False)
+os.chdir(stub)
+pc = {"mac": "Mac", "windows": "Windows 电脑"}.get(target, target)
+note = ("本次会话操作的是用户的 " + pc + "（tramp 目标 `" + target + "`），项目目录是 " + folder +
+        "，优先于全局说明里的默认目标和默认目录；tramp 的相对路径也以它为准。不要切换到其他电脑，除非用户明确要求。"
+        "开始处理项目任务前，如果该目录里有 CLAUDE.md，先用 tramp 读取并遵守。服务器上的当前目录只存放配置，不是项目。")
+if target == "windows":
+    note += "命令用 PowerShell 7 语法。改文件前注意保留原有的换行符（可能是 CRLF）。"
+os.environ["PATH"] = os.path.expanduser("~/.local/bin") + ":" + os.environ.get("PATH", "")
+cmd = ["claude", "--append-system-prompt", note]
+if args:
+    os.execvp("claude", cmd + args)
+os.execvp("tmux", ["tmux", "new-session", "-A", "-s", name, "-c", stub] + cmd)
