@@ -135,7 +135,7 @@ Project config overrides global by target name. The `default` target auto-connec
 - Native multiplexed channels (`golang.org/x/crypto/ssh`) — no sentinel protocol
 - SFTP for file I/O — binary-safe, no base64 encoding
 - Auth: SSH agent (Unix + Windows OpenSSH) → identity file → default keys
-- Host key verification via `~/.ssh/known_hosts` (set `insecureIgnoreHostKey: true` to skip)
+- Host key verification via `~/.ssh/known_hosts`; the file must exist (set `insecureIgnoreHostKey: true` to skip)
 - Persistent connection, reused across tool calls
 - Port forwarding support
 

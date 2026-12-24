@@ -24,7 +24,7 @@ func registerContextResource(server *gomcp.Server, svc *Service) {
 					Text: `No remote target active. Use target_add and target_switch to connect.
 
 TARGET CONFIG SCHEMA (for target_add):
-SSH: {"type":"ssh","host":"user@hostname","port":22,"shell":"bash","cwd":"/path","identityFile":"~/.ssh/id_ed25519","insecureIgnoreHostKey":true,"timeout":60000}
+SSH: {"type":"ssh","host":"user@hostname","port":22,"shell":"bash","cwd":"/path","identityFile":"~/.ssh/id_ed25519","timeout":60000}
 Docker: {"type":"docker","container":"name","shell":"bash","cwd":"/path","timeout":60000}
 Note: Do NOT pass SSH CLI flags. Use the config fields above. All fields except type and host/container are optional.`,
 				}},
@@ -70,7 +70,7 @@ NETWORK BOUNDARY:
 - If you need to transfer files between local and remote, use local Read + tramp write (or vice versa).
 
 TARGET CONFIG SCHEMA (for target_add):
-SSH: {"type":"ssh","host":"user@hostname","port":22,"shell":"bash","cwd":"/path","identityFile":"~/.ssh/id_ed25519","insecureIgnoreHostKey":true,"timeout":60000}
+SSH: {"type":"ssh","host":"user@hostname","port":22,"shell":"bash","cwd":"/path","identityFile":"~/.ssh/id_ed25519","timeout":60000}
 Docker: {"type":"docker","container":"name","shell":"bash","cwd":"/path","timeout":60000}
 Note: Do NOT pass SSH CLI flags (like -o StrictHostKeyChecking=no). Use the config fields above instead.`,
 			tgt.Name, targetInfo, envInfo, cwdInfo)

@@ -4,11 +4,14 @@ package transport
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +30,7 @@ type SSHTransport struct {
 	cfg    target.TargetConfig
 	state  TransportState
 	client *ssh.Client
+	conn   *activityConn
 	sftp   *sftp.Client
 	info   *RemoteInfo
 	driver shell.ShellDriver
@@ -79,13 +83,15 @@ func (t *SSHTransport) Connect(ctx context.Context) error {
 		sshConfig.Timeout = 15 * time.Second
 	}
 
-	addr := fmt.Sprintf("%s:%d", host, port)
-	client, err := ssh.Dial("tcp", addr, sshConfig)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	client, conn, err := dialSSH(ctx, addr, sshConfig, t.cfg.InsecureIgnoreHostKey)
 	if err != nil {
 		t.state = StateError
 		return fmt.Errorf("SSH dial %s: %w", addr, err)
 	}
 	t.client = client
+	t.conn = conn
+	watch(client, conn)
 
 	// Open SFTP subsystem
 	sftpClient, err := sftp.NewClient(client)
@@ -150,14 +156,15 @@ func (t *SSHTransport) Close() error {
 
 // Exec executes a command on the remote host via a new SSH session channel.
 func (t *SSHTransport) Exec(ctx context.Context, command string, opts *ExecOptions) (*ExecResult, error) {
-	if t.state != StateConnected {
+	client, _, _ := t.handles()
+	if client == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 
 	// Wrap with cwd if configured
 	wrapped := t.driver.CwdWrap(command, t.cfg.Cwd)
 
-	session, err := t.client.NewSession()
+	session, err := client.NewSession()
 	if err != nil {
 		return nil, fmt.Errorf("new session: %w", err)
 	}
@@ -207,12 +214,13 @@ func (t *SSHTransport) Exec(ctx context.Context, command string, opts *ExecOptio
 
 // ReadFile reads a file from the remote via SFTP.
 func (t *SSHTransport) ReadFile(ctx context.Context, path string) ([]byte, error) {
-	if t.sftp == nil {
+	_, sftpClient, _ := t.handles()
+	if sftpClient == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 
 	resolved := t.resolvePath(path)
-	f, err := t.sftp.Open(resolved)
+	f, err := sftpClient.Open(resolved)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", resolved, err)
 	}
@@ -221,38 +229,122 @@ func (t *SSHTransport) ReadFile(ctx context.Context, path string) ([]byte, error
 	return io.ReadAll(f)
 }
 
-// WriteFile writes a file on the remote via SFTP.
+// WriteFile writes a file on the remote. The content is uploaded in full to a
+// temporary file next to the destination and only then copied over it on the
+// remote side, so losing the connection mid-upload leaves the original intact.
+// Copying (not renaming) keeps the owner, permissions, ACLs and symlinks.
 func (t *SSHTransport) WriteFile(ctx context.Context, path string, content []byte) error {
-	if t.sftp == nil {
+	client, sftpClient, _ := t.handles()
+	if client == nil || sftpClient == nil {
 		return fmt.Errorf("not connected")
 	}
 
 	resolved := t.resolvePath(path)
+	if strings.ContainsRune(resolved, 0) {
+		return fmt.Errorf("path contains a null byte")
+	}
+	info, statErr := sftpClient.Stat(resolved)
+	if statErr == nil && info.IsDir() {
+		return fmt.Errorf("%s is a directory", resolved)
+	}
 
 	// Ensure parent directory exists
 	dir := filepath.Dir(resolved)
-	if err := t.sftp.MkdirAll(dir); err != nil {
+	if err := sftpClient.MkdirAll(dir); err != nil {
 		return fmt.Errorf("mkdir %s: %w", dir, err)
 	}
 
-	f, err := t.sftp.Create(resolved)
-	if err != nil {
-		return fmt.Errorf("create %s: %w", resolved, err)
+	suffix := make([]byte, 8)
+	if _, err := rand.Read(suffix); err != nil {
+		return err
 	}
-	defer f.Close()
+	tmp := fmt.Sprintf("%s/.tramp-%x.tmp", filepath.ToSlash(dir), suffix)
+	if err := uploadTemp(sftpClient, tmp, content, statErr == nil); err != nil {
+		sftpClient.Remove(tmp)
+		return fmt.Errorf("uploading %s (original not modified): %w", resolved, err)
+	}
 
-	_, err = f.Write(content)
-	return err
+	var cmd string
+	if t.cfg.Shell == "pwsh" {
+		cmd = fmt.Sprintf("$ErrorActionPreference = 'Stop'; [IO.File]::Copy(%s, %s, $true)",
+			t.driver.Escape(tmp), t.driver.Escape(resolved))
+	} else {
+		cmd = fmt.Sprintf("cp -- %s %s", t.driver.Escape(tmp), t.driver.Escape(resolved))
+	}
+	if err := runCopy(ctx, client, cmd); err != nil {
+		// The copy may have started, so keep the complete upload for recovery.
+		return fmt.Errorf("replacing %s: %w (the full new content is kept in %s)", resolved, err, tmp)
+	}
+	if err := sftpClient.Remove(tmp); err != nil {
+		return fmt.Errorf("%s was written, but removing %s failed: %w", resolved, tmp, err)
+	}
+	return nil
+}
+
+// uploadTemp creates a new file and writes content to it. When it will replace
+// an existing file it is made private, as the original may be; the copy keeps
+// the original's permissions. A new file gets its permissions from this one.
+func uploadTemp(c *sftp.Client, tmp string, content []byte, private bool) error {
+	f, err := c.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	if private {
+		if err := f.Chmod(0o600); err != nil {
+			f.Close()
+			return err
+		}
+	}
+	if _, err := f.Write(content); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// runCopy runs a command and reports its stderr on failure.
+func runCopy(ctx context.Context, client *ssh.Client, cmd string) error {
+	session, err := client.NewSession()
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+
+	var stderr bytes.Buffer
+	session.Stderr = &stderr
+	done := make(chan error, 1)
+	go func() { done <- session.Run(cmd) }()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-done:
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+		return nil
+	}
+}
+
+// handles returns the live connection objects, or nils when not connected.
+func (t *SSHTransport) handles() (*ssh.Client, *sftp.Client, *activityConn) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.state != StateConnected {
+		return nil, nil, nil
+	}
+	return t.client, t.sftp, t.conn
 }
 
 // HealthCheck verifies the connection is still alive.
 func (t *SSHTransport) HealthCheck(ctx context.Context) error {
-	if t.client == nil {
+	client, _, conn := t.handles()
+	if client == nil {
 		return fmt.Errorf("not connected")
 	}
-	// Send a global request that does nothing — if it doesn't error, the connection is alive
-	_, _, err := t.client.SendRequest("keepalive@openssh.com", true, nil)
-	if err != nil {
+	if err := probe(ctx, client, conn); err != nil {
+		if errors.Is(err, errConnDead) {
+			client.Close() // so that Close does not block on the dead connection
+		}
 		return fmt.Errorf("health check failed: %w", err)
 	}
 	return nil
@@ -338,8 +430,7 @@ func buildHostKeyCallback(insecure bool) (ssh.HostKeyCallback, error) {
 
 	knownHostsPath := filepath.Join(expandHome("~/.ssh"), "known_hosts")
 	if _, err := os.Stat(knownHostsPath); err != nil {
-		// No known_hosts file — fall back to insecure with a note
-		return ssh.InsecureIgnoreHostKey(), nil
+		return nil, fmt.Errorf("cannot verify the host key: %w; connect once with ssh and confirm the fingerprint to create the file", err)
 	}
 
 	callback, err := knownhosts.New(knownHostsPath)
@@ -348,6 +439,56 @@ func buildHostKeyCallback(insecure bool) (ssh.HostKeyCallback, error) {
 	}
 	return callback, nil
 }
+
+// dialSSH connects with a deadline on the whole handshake. A tunnel endpoint
+// can accept TCP while the machine behind it is asleep and never answers.
+func dialSSH(ctx context.Context, addr string, cfg *ssh.ClientConfig, insecure bool) (*ssh.Client, *activityConn, error) {
+	dialer := net.Dialer{Timeout: cfg.Timeout}
+	raw, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !insecure {
+		cfg.HostKeyAlgorithms = knownHostKeyAlgorithms(cfg.HostKeyCallback, addr, raw.RemoteAddr())
+	}
+
+	conn := newActivityConn(raw)
+	raw.SetDeadline(time.Now().Add(handshakeTimeout))
+	c, chans, reqs, err := ssh.NewClientConn(conn, addr, cfg)
+	if err != nil {
+		raw.Close()
+		return nil, nil, err
+	}
+	raw.SetDeadline(time.Time{})
+	return ssh.NewClient(c, chans, reqs), conn, nil
+}
+
+// knownHostKeyAlgorithms returns the algorithms matching the keys recorded for
+// addr. Without this the server may offer a key type that is not recorded, and
+// a trusted host would be rejected as a mismatch. It returns nil (library
+// defaults) for unknown hosts, which the callback then rejects.
+func knownHostKeyAlgorithms(cb ssh.HostKeyCallback, addr string, remote net.Addr) []string {
+	var keyErr *knownhosts.KeyError
+	if !errors.As(cb(addr, remote, probeKey{}), &keyErr) {
+		return nil
+	}
+	var algos []string
+	for _, known := range keyErr.Want {
+		if known.Key.Type() == ssh.KeyAlgoRSA {
+			algos = append(algos, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256)
+		} else {
+			algos = append(algos, known.Key.Type())
+		}
+	}
+	return algos
+}
+
+// probeKey never matches a recorded key; it makes the callback list them.
+type probeKey struct{}
+
+func (probeKey) Type() string                        { return "tramp-probe" }
+func (probeKey) Marshal() []byte                     { return []byte("tramp-probe") }
+func (probeKey) Verify([]byte, *ssh.Signature) error { return errors.New("probe key") }
 
 // buildAuthMethods creates SSH auth methods from available sources.
 func buildAuthMethods(identityFile string) ([]ssh.AuthMethod, error) {

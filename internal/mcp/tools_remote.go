@@ -7,6 +7,7 @@ import (
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/marcfargas/tramp/internal/shell"
 	"github.com/marcfargas/tramp/internal/target"
 	"github.com/marcfargas/tramp/internal/transport"
 )
@@ -101,8 +102,15 @@ func (s *Service) RemoteEdit(ctx context.Context, targetName, path, oldString, n
 	}
 
 	content := string(data)
-	if !strings.Contains(content, oldString) {
+	if oldString == "" {
+		return fmt.Errorf("old_string must not be empty")
+	}
+	count := strings.Count(content, oldString)
+	if count == 0 {
 		return fmt.Errorf("old_string not found in %s", path)
+	}
+	if count > 1 && !replaceAll {
+		return fmt.Errorf("old_string occurs %d times in %s; add surrounding text to make it unique, or set replace_all", count, path)
 	}
 
 	var updated string
@@ -113,6 +121,31 @@ func (s *Service) RemoteEdit(ctx context.Context, targetName, path, oldString, n
 	}
 
 	return conn.WriteFile(ctx, path, []byte(updated))
+}
+
+// quote makes s a single literal argument for the remote shell.
+func quote(info *transport.RemoteInfo, s string) (string, error) {
+	if strings.ContainsRune(s, 0) {
+		return "", fmt.Errorf("argument contains a null byte")
+	}
+	if info != nil && info.Shell == "pwsh" {
+		return shell.NewPwshDriver().ForceQuote(s), nil
+	}
+	return shell.NewBashDriver().Escape(s), nil
+}
+
+// quotePath quotes a path. Quoting stops the shell from expanding ~, so that is
+// done here, and a leading dash is kept from being read as an option.
+func quotePath(info *transport.RemoteInfo, path string) (string, error) {
+	switch {
+	case path == "":
+		path = "."
+	case info != nil && info.Homedir != "" && (path == "~" || strings.HasPrefix(path, "~/")):
+		path = info.Homedir + path[1:]
+	case strings.HasPrefix(path, "-"):
+		path = "./" + path
+	}
+	return quote(info, path)
 }
 
 // RemoteGlob performs file pattern matching on the specified or active target.
@@ -129,10 +162,18 @@ func (s *Service) RemoteGlob(ctx context.Context, targetName, pattern, path stri
 
 	var cmd string
 	info := conn.Info()
+	quotedPath, err := quotePath(info, searchPath)
+	if err != nil {
+		return "", err
+	}
+	quotedPattern, err := quote(info, pattern)
+	if err != nil {
+		return "", err
+	}
 	if info != nil && info.Shell == "pwsh" {
-		cmd = fmt.Sprintf("Get-ChildItem -Path '%s' -Recurse -Name -Filter '%s'", searchPath, pattern)
+		cmd = fmt.Sprintf("Get-ChildItem -Path %s -Recurse -Name -Filter %s", quotedPath, quotedPattern)
 	} else {
-		cmd = fmt.Sprintf("find %s -name '%s' -type f 2>/dev/null | head -250 | sort", searchPath, pattern)
+		cmd = fmt.Sprintf("find %s -name %s -type f 2>/dev/null | head -250 | sort", quotedPath, quotedPattern)
 	}
 
 	result, err := conn.Exec(ctx, cmd, nil)
@@ -154,6 +195,16 @@ func (s *Service) RemoteGrep(ctx context.Context, targetName, pattern, path, fil
 		searchPath = tgt.Config.Cwd
 	}
 
+	info := conn.Info()
+	quotedPath, err := quotePath(info, searchPath)
+	if err != nil {
+		return "", err
+	}
+	quotedPattern, err := quote(info, pattern)
+	if err != nil {
+		return "", err
+	}
+
 	var args []string
 	args = append(args, "grep", "-r", "-n")
 
@@ -161,7 +212,11 @@ func (s *Service) RemoteGrep(ctx context.Context, targetName, pattern, path, fil
 		args = append(args, fmt.Sprintf("-C%d", contextLines))
 	}
 	if glob != "" {
-		args = append(args, fmt.Sprintf("--include='%s'", glob))
+		include, err := quote(info, "--include="+glob)
+		if err != nil {
+			return "", err
+		}
+		args = append(args, include)
 	}
 
 	switch outputMode {
@@ -171,8 +226,7 @@ func (s *Service) RemoteGrep(ctx context.Context, targetName, pattern, path, fil
 		args = append(args, "-c")
 	}
 
-	args = append(args, fmt.Sprintf("'%s'", pattern))
-	args = append(args, searchPath)
+	args = append(args, "-e", quotedPattern, "--", quotedPath)
 	args = append(args, "2>/dev/null", "| head -250")
 
 	cmd := strings.Join(args, " ")
@@ -196,11 +250,15 @@ func (s *Service) RemoteLS(ctx context.Context, targetName, path string) (string
 	}
 
 	info := conn.Info()
+	quotedPath, err := quotePath(info, lsPath)
+	if err != nil {
+		return "", err
+	}
 	var cmd string
 	if info != nil && info.Shell == "pwsh" {
-		cmd = fmt.Sprintf("Get-ChildItem -Path '%s' | Format-Table -AutoSize Name, Length, LastWriteTime", lsPath)
+		cmd = fmt.Sprintf("Get-ChildItem -Path %s | Format-Table -AutoSize Name, Length, LastWriteTime", quotedPath)
 	} else {
-		cmd = fmt.Sprintf("ls -la %s", lsPath)
+		cmd = fmt.Sprintf("ls -la %s", quotedPath)
 	}
 
 	result, err := conn.Exec(ctx, cmd, nil)

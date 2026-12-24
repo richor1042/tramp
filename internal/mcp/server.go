@@ -77,7 +77,7 @@ func registerTargetTools(server *gomcp.Server, svc *Service) {
 	gomcp.AddTool(server, &gomcp.Tool{
 		Name: "target_add",
 		Description: `Add a new remote target. Config is a JSON string with these fields:
-SSH: {"type":"ssh","host":"user@hostname","port":22,"shell":"bash","cwd":"/path","identityFile":"~/.ssh/key","insecureIgnoreHostKey":false,"timeout":60000}
+SSH: {"type":"ssh","host":"user@hostname","port":22,"shell":"bash","cwd":"/path","identityFile":"~/.ssh/key","timeout":60000}
 Docker: {"type":"docker","container":"name","shell":"bash","cwd":"/path","timeout":60000}
 Only type + host (SSH) or type + container (Docker) are required. Set persist=true to save to .claude/tramp.json.`,
 	}, func(ctx context.Context, req *gomcp.CallToolRequest, args TargetAddInput) (*gomcp.CallToolResult, any, error) {

@@ -128,7 +128,7 @@ func TestRemoteWrite(t *testing.T) {
 
 func TestRemoteEdit(t *testing.T) {
 	mock := &mockTransportRemote{
-		readResult: []byte("hello world, hello universe"),
+		readResult: []byte("hello world, hi universe"),
 	}
 	svc := setupTestService(mock)
 
@@ -136,8 +136,8 @@ func TestRemoteEdit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RemoteEdit failed: %v", err)
 	}
-	if string(mock.writeResult) != "goodbye world, hello universe" {
-		t.Errorf("edited = %q, want %q", string(mock.writeResult), "goodbye world, hello universe")
+	if string(mock.writeResult) != "goodbye world, hi universe" {
+		t.Errorf("edited = %q, want %q", string(mock.writeResult), "goodbye world, hi universe")
 	}
 }
 
