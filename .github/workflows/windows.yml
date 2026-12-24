@@ -33,6 +33,14 @@ jobs:
         run: |
           export TRAMP_TEST_WIN_KEY="$USERPROFILE\\.ssh\\ci" TRAMP_TEST_WIN_ROOT=C:/proj TRAMP_TEST_WIN_SECRET="$USERPROFILE\\secret.txt"
           go test ./internal/mcp -run TestRealWindowsRemote -count=1 -v
+      - name: Remote tools diagnostics
+        if: failure()
+        shell: powershell
+        run: |
+          Get-Content C:\ProgramData\ssh\sshd_config | Where-Object { $_ -match '^\s*[A-Z]' }
+          icacls C:\Users\claudedev\.ssh\authorized_keys
+          Get-LocalGroup | Where-Object Name -match ssh | Format-List Name, SID
+          Get-WinEvent -LogName OpenSSH/Operational -MaxEvents 15 | ForEach-Object Message
       - name: Launcher folder checks
         shell: powershell
         run: |

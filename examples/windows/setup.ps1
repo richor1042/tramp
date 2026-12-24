@@ -67,6 +67,11 @@ if (-not (Test-Path HKLM:\SOFTWARE\OpenSSH)) { New-Item HKLM:\SOFTWARE\OpenSSH |
 $old = (Get-ItemProperty HKLM:\SOFTWARE\OpenSSH).DefaultShell
 if ($old -and $old -ne $pwsh) { Write-Warning "SSH default shell changed from $old to $pwsh (applies to all SSH users)." }
 New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -PropertyType String -Force -Value $pwsh | Out-Null
+# Newer Windows versions only let administrators and this group log in.
+$grp = Get-LocalGroup | Where-Object { $_.SID.Value -eq 'S-1-5-32-585' -or $_.Name -eq 'OpenSSH Users' } | Select-Object -First 1
+if ($grp -and -not (Get-LocalGroupMember -Group $grp -ErrorAction SilentlyContinue | Where-Object { $_.SID.Value -eq $sid })) {
+  Add-LocalGroupMember -Group $grp -Member $user
+}
 Set-Service sshd -StartupType Automatic
 Start-Service sshd   # writes the default configuration and host keys
 if ($hadSshd) {
