@@ -248,6 +248,92 @@ chmod +a "user:claudedev allow read,write,readattr" ~/.docker/run/docker.sock
 
 再把 Docker Desktop 自带的 `docker-compose` 和 `docker-buildx` 链接到 `claudedev` 的 `~/.docker/cli-plugins/`。
 
+### Windows：添加受限用户
+
+> 以下步骤按微软文档和 tramp 代码整理，**还没有在 Windows 上实测**。`rclaude`、隧道和授权脚本目前只有 Mac 版。
+
+除第 2 步外，都在**管理员 PowerShell** 里运行。
+
+**1. 新建普通用户。** 只加入“用户”组，不要加入管理员组。用 SID 是因为组名在中文系统里不一样：
+
+```powershell
+$pw = Read-Host "claudedev 的密码" -AsSecureString
+New-LocalUser -Name claudedev -Password $pw -PasswordNeverExpires
+Add-LocalGroupMember -SID S-1-5-32-545 -Member claudedev
+```
+
+**2. 放入服务器公钥。** 先以 `claudedev` 打开一个窗口，系统会自动建立它的用户目录（不要手动创建 `C:\Users\claudedev`）：
+
+```powershell
+runas /user:claudedev powershell
+```
+
+在新窗口里运行：
+
+```powershell
+mkdir "$env:USERPROFILE\.ssh"
+Set-Content "$env:USERPROFILE\.ssh\authorized_keys" -Encoding ascii -Value 'restrict,port-forwarding,permitopen="localhost:*",permitopen="127.0.0.1:*",from="127.0.0.1,::1" ssh-ed25519 <服务器公钥>'
+```
+
+**3. 安装 SSH 服务。** 先安装 PowerShell 7，再把它设为 SSH 的默认 shell，因为 tramp 会直接发送 PowerShell 命令。这个设置对所有 SSH 用户生效：
+
+```powershell
+Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0
+New-ItemProperty -Path HKLM:\SOFTWARE\OpenSSH -Name DefaultShell -PropertyType String -Force `
+  -Value "C:\Program Files\PowerShell\7\pwsh.exe"
+Set-Service sshd -StartupType Automatic
+Start-Service sshd
+```
+
+如果 SSH 只给隧道用，在 `C:\ProgramData\ssh\sshd_config` 开头（所有 `Match` 之前）加上下面两行，再运行 `Restart-Service sshd`。这样只接受本机连接，并关闭密码登录：
+
+```
+ListenAddress 127.0.0.1
+PasswordAuthentication no
+```
+
+**4. 项目目录授权。** `M` 是可读、可改、可删，`(OI)(CI)` 让新文件自动继承：
+
+```powershell
+icacls "C:\<项目根目录>" /grant "claudedev:(OI)(CI)M"
+```
+
+检查其他位置：`C:\Users\<你>` 默认不允许其他普通用户读取；但 **D 盘等其他磁盘默认往往允许所有登录用户修改**，用 `icacls D:\` 查看，不想开放的目录要单独收紧。
+
+**5. 可选工具。** Node 用官方安装包装给所有用户。Docker Desktop 需要把用户加入 `docker-users` 组，风险与上面的 Docker 警告相同：
+
+```powershell
+Add-LocalGroupMember -Group docker-users -Member claudedev
+```
+
+**6. 反向隧道。** 在 Windows 上用自己的账号运行。Mac 已占用 2222，所以这里用 2223；要长期保持，可以放进“任务计划程序”：
+
+```powershell
+ssh -N -p <端口> -o ServerAliveInterval=15 -o ExitOnForwardFailure=yes -R 127.0.0.1:2223:127.0.0.1:22 <用户>@<服务器>
+```
+
+**7. 服务器上添加目标。** 先运行 `ssh -i ~/.ssh/<私钥> -p 2223 claudedev@127.0.0.1`，核对主机指纹后接受，再在 `~/.claude/tramp.json` 的 `targets` 里加上：
+
+```json
+"windows": {
+  "type": "ssh",
+  "host": "claudedev@127.0.0.1",
+  "port": 2223,
+  "identityFile": "~/.ssh/<私钥>",
+  "shell": "pwsh",
+  "cwd": "C:/<项目根目录>/<项目>"
+}
+```
+
+**已知限制：** 从 Linux 或 Mac 操作 Windows 时，tramp 的读写和编辑工具不认识 `C:\...` 这类绝对路径，会把它当成相对路径。请设置好 `cwd`，并使用带正斜杠的相对路径，例如 `src/app.ts`。
+
+**撤销：**
+
+```powershell
+icacls "C:\<项目根目录>" /remove:g claudedev
+Remove-LocalUser claudedev
+```
+
 ### 服务器端配置
 
 `~/.claude/tramp.json`：
